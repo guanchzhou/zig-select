@@ -92,6 +92,20 @@ pub const cases = [_]Case{
         .exit = 2,
     },
     .{
+        .name = "error: pack duplicate index",
+        .args = &.{"pack"},
+        .stdin = "{\"order\":[0,0],\"costs\":[1,2],\"budget\":5}",
+        .stderr = "order contains duplicate unit 0",
+        .exit = 1,
+    },
+    .{
+        .name = "error: ragged similarity matrix",
+        .args = &.{"mmr"},
+        .stdin = "{\"relevance\":[1,0.5],\"similarity\":[[1,0],[0]],\"lambda\":0.5}",
+        .stderr = "matrix row 1 has 1 values, expected 2",
+        .exit = 1,
+    },
+    .{
         .name = "help: exits 0",
         .args = &.{"--help"},
     },

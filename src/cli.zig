@@ -34,9 +34,12 @@ fn fail(comptime fmt: []const u8, args: anytype) noreturn {
 
 fn flatten(arena: std.mem.Allocator, rows: []const []const f64, cols: ?usize) ![]f64 {
     const width = cols orelse (if (rows.len == 0) 0 else rows[0].len);
-    const out = try arena.alloc(f64, rows.len * width);
     for (rows, 0..) |r, i| {
         if (r.len != width) fail("matrix row {d} has {d} values, expected {d}", .{ i, r.len, width });
+    }
+    const total = std.math.mul(usize, rows.len, width) catch fail("matrix size overflows", .{});
+    const out = try arena.alloc(f64, total);
+    for (rows, 0..) |r, i| {
         @memcpy(out[i * width ..][0..width], r);
     }
     return out;
@@ -94,7 +97,13 @@ pub fn main(init: std.process.Init) !void {
 
     if (std.mem.eql(u8, cmd, "pack")) {
         const in = parse(struct { order: []const u32, costs: []const u32, budget: u64 }, arena, text);
-        for (in.order) |i| if (i >= in.costs.len) fail("order refers to unit {d} of {d}", .{ i, in.costs.len });
+        const seen = try arena.alloc(bool, in.costs.len);
+        @memset(seen, false);
+        for (in.order) |i| {
+            if (i >= in.costs.len) fail("order refers to unit {d} of {d}", .{ i, in.costs.len });
+            if (seen[i]) fail("order contains duplicate unit {d}", .{i});
+            seen[i] = true;
+        }
         const kept = try arena.alloc(u32, in.order.len);
         const p = try select.pack.pack(in.order, in.costs, in.budget, kept);
         try emit(out, .{ .kept = kept[0..p.kept], .cost = p.cost });
@@ -143,17 +152,22 @@ pub fn main(init: std.process.Init) !void {
             max_items: usize,
             eps: f64 = 1e-10,
         }, arena, text);
+        const max_kernel_entries: usize = 1 << 24;
         var n: usize = 0;
         const l = if (in.kernel) |k| blk: {
             n = k.len;
+            const nn = std.math.mul(usize, n, n) catch fail("kernel size overflows", .{});
+            if (nn > max_kernel_entries) fail("kernel has {d} entries, exceeds limit of {d}", .{ nn, max_kernel_entries });
             break :blk try square(arena, k, n, "kernel");
         } else blk: {
             const f = in.features orelse fail("dpp needs features and quality, or kernel", .{});
             const q = in.quality orelse fail("dpp needs quality with features", .{});
             if (f.len != q.len) fail("features and quality differ in length", .{});
             n = q.len;
+            const nn = std.math.mul(usize, n, n) catch fail("kernel size overflows", .{});
+            if (nn > max_kernel_entries) fail("kernel has {d} entries, exceeds limit of {d}", .{ nn, max_kernel_entries });
             const flat = try flatten(arena, f, null);
-            const l = try arena.alloc(f64, n * n);
+            const l = try arena.alloc(f64, nn);
             try select.dpp.kernel(flat, if (n == 0) 0 else f[0].len, q, l);
             break :blk l;
         };

@@ -18,6 +18,7 @@ pub const Model = struct {
     }
 
     pub fn predict(m: Model, x: f64) f64 {
+        if (m.starts.len == 0 or m.values.len == 0 or std.math.isNan(x)) return std.math.nan(f64);
         var lo: usize = 0;
         var hi: usize = m.starts.len;
         while (lo < hi) {
@@ -34,16 +35,44 @@ fn byX(_: void, a: Point, b: Point) bool {
     return a.x < b.x;
 }
 
+fn poolMean(va: f64, wa: f64, vb: f64, wb: f64) struct { v: f64, w: f64 } {
+    const w = wa + wb;
+    const frac: f64 = if (w == 0)
+        0.5
+    else if (std.math.isFinite(w))
+        wb / w
+    else
+        (0.5 * wb) / (0.5 * wa + 0.5 * wb);
+    const diff = vb - va;
+    const v = if (std.math.isFinite(diff))
+        va + diff * frac
+    else
+        va * (1.0 - frac) + vb * frac;
+    return .{ .v = v, .w = w };
+}
+
 /// Fits a non-decreasing step function. `weights` may be null (all ones). Needs at least one
-/// point, and no x may be NaN.
+/// point, no x may be NaN, y must be finite, and weights must be non-negative and finite.
 pub fn fit(gpa: std.mem.Allocator, xs: []const f64, ys: []const f64, weights: ?[]const f64) !Model {
     if (xs.len == 0) return error.Empty;
     if (ys.len != xs.len) return error.LengthMismatch;
     if (weights) |w| if (w.len != xs.len) return error.LengthMismatch;
     for (xs) |x| if (std.math.isNan(x)) return error.NotANumber;
+    for (ys) |y| if (!std.math.isFinite(y)) return error.NotFinite;
+    var max_w: f64 = 0;
+    if (weights) |ws| {
+        for (ws) |w| {
+            if (!(w >= 0 and std.math.isFinite(w))) return error.InvalidWeight;
+            if (w > max_w) max_w = w;
+        }
+    }
+    const scale_weights = max_w > 0 and !std.math.isFinite(max_w * @as(f64, @floatFromInt(xs.len)));
     const pts = try gpa.alloc(Point, xs.len);
     defer gpa.free(pts);
-    for (pts, xs, ys, 0..) |*p, x, y, i| p.* = .{ .x = x, .y = y, .w = if (weights) |w| w[i] else 1 };
+    for (pts, xs, ys, 0..) |*p, x, y, i| {
+        const raw_w = if (weights) |w| w[i] else 1.0;
+        p.* = .{ .x = x, .y = y, .w = if (scale_weights) raw_w / max_w else raw_w };
+    }
     std.mem.sort(Point, pts, {}, byX);
 
     // Merge equal x into one point.
@@ -51,9 +80,9 @@ pub fn fit(gpa: std.mem.Allocator, xs: []const f64, ys: []const f64, weights: ?[
     for (pts) |p| {
         if (n > 0 and pts[n - 1].x == p.x) {
             const q = &pts[n - 1];
-            const w = q.w + p.w;
-            q.y = if (w > 0) (q.y * q.w + p.y * p.w) / w else 0.5 * (q.y + p.y);
-            q.w = w;
+            const pooled = poolMean(q.y, q.w, p.y, p.w);
+            q.y = pooled.v;
+            q.w = pooled.w;
         } else {
             pts[n] = p;
             n += 1;
@@ -74,9 +103,9 @@ pub fn fit(gpa: std.mem.Allocator, xs: []const f64, ys: []const f64, weights: ?[
         wt[blocks] = p.w;
         blocks += 1;
         while (blocks > 1 and val[blocks - 2] > val[blocks - 1]) {
-            const w = wt[blocks - 2] + wt[blocks - 1];
-            val[blocks - 2] = if (w > 0) (val[blocks - 2] * wt[blocks - 2] + val[blocks - 1] * wt[blocks - 1]) / w else 0.5 * (val[blocks - 2] + val[blocks - 1]);
-            wt[blocks - 2] = w;
+            const pooled = poolMean(val[blocks - 2], wt[blocks - 2], val[blocks - 1], wt[blocks - 1]);
+            val[blocks - 2] = pooled.v;
+            wt[blocks - 2] = pooled.w;
             blocks -= 1;
         }
     }
@@ -113,4 +142,25 @@ test "rejects empty, mismatched and NaN input" {
     try std.testing.expectError(error.LengthMismatch, fit(gpa, &.{ 0.1, 0.2 }, &.{1}, null));
     try std.testing.expectError(error.LengthMismatch, fit(gpa, &.{ 0.1, 0.2 }, &.{ 0, 1 }, &.{1}));
     try std.testing.expectError(error.NotANumber, fit(gpa, &.{ 0.1, std.math.nan(f64) }, &.{ 0, 1 }, null));
+    try std.testing.expectError(error.NotFinite, fit(gpa, &.{ 0.1, 0.2 }, &.{ 0, std.math.nan(f64) }, null));
+    try std.testing.expectError(error.NotFinite, fit(gpa, &.{ 0.1, 0.2 }, &.{ 0, std.math.inf(f64) }, null));
+    try std.testing.expectError(error.InvalidWeight, fit(gpa, &.{ 0.1, 0.2 }, &.{ 0, 1 }, &.{ 1, -1 }));
+    try std.testing.expectError(error.InvalidWeight, fit(gpa, &.{ 0.1, 0.2 }, &.{ 0, 1 }, &.{ 1, std.math.nan(f64) }));
+    try std.testing.expectError(error.InvalidWeight, fit(gpa, &.{ 0.1, 0.2 }, &.{ 0, 1 }, &.{ 1, std.math.inf(f64) }));
+}
+
+test "overflow-safe weighted pooling and predict edge cases" {
+    const gpa = std.testing.allocator;
+    const m = try fit(gpa, &.{ 0.1, 0.2, 0.3 }, &.{ 2, 2, 2 }, &.{ 1e308, 1e308, 1e308 });
+    defer m.deinit(gpa);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), m.predict(0.2), 1e-12);
+
+    const m2 = try fit(gpa, &.{ 0.1, 0.2, 0.3 }, &.{ 3, 2, 1 }, &.{ 1e308, 1e308, 1e308 });
+    defer m2.deinit(gpa);
+    try std.testing.expectApproxEqAbs(@as(f64, 2.0), m2.predict(0.2), 1e-12);
+
+    try std.testing.expect(std.math.isNan(m.predict(std.math.nan(f64))));
+
+    const empty_model: Model = .{ .starts = &.{}, .values = &.{} };
+    try std.testing.expect(std.math.isNan(empty_model.predict(0.5)));
 }

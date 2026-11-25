@@ -19,15 +19,16 @@ pub fn calibrate(losses: []const f64, n: usize, m: usize, alpha: f64, bound: f64
     for (0..m) |j| {
         var sum: f64 = 0;
         for (0..n) |i| sum += losses[i * m + j];
-        const risk = nf / (nf + 1) * (sum / nf) + bound / (nf + 1);
+        const risk = (sum + bound) / (nf + 1);
         if (risk <= alpha) return j;
     }
     return null;
 }
 
-/// Checks the precondition: `losses` holds n x m values, and every row is non-increasing and
-/// within [0, bound]. NaN fails the check.
+/// Checks the precondition: `losses` holds n x m values, `bound` is finite and non-negative,
+/// and every row is non-increasing and within [0, bound]. NaN fails the check.
 pub fn isMonotone(losses: []const f64, n: usize, m: usize, bound: f64) bool {
+    if (!(bound >= 0 and std.math.isFinite(bound))) return false;
     const len = std.math.mul(usize, n, m) catch return false;
     if (losses.len != len) return false;
     for (0..n) |i| {
@@ -69,4 +70,11 @@ test "shape errors" {
     try std.testing.expectError(error.Empty, calibrate(&.{}, 0, 2, 0.5, 1));
     try std.testing.expectError(error.LengthMismatch, calibrate(&losses, 3, 2, 0.5, 1));
     try std.testing.expectError(error.Overflow, calibrate(&losses, std.math.maxInt(usize), 2, 0.5, 1));
+}
+
+test "isMonotone rejects negative, NaN, and infinite bound even when empty" {
+    try std.testing.expect(!isMonotone(&.{}, 0, 0, -1));
+    try std.testing.expect(!isMonotone(&.{}, 0, 2, std.math.nan(f64)));
+    try std.testing.expect(!isMonotone(&.{}, 2, 0, std.math.inf(f64)));
+    try std.testing.expect(isMonotone(&.{}, 0, 2, 1));
 }

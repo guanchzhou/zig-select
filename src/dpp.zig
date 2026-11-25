@@ -24,9 +24,12 @@ pub fn kernel(features: []const f64, d: usize, quality: []const f64, l: []f64) e
 
 /// Writes the chosen indices, in selection order, into `out` and returns how many were chosen.
 pub fn greedy(gpa: std.mem.Allocator, l: []const f64, n: usize, max_items: usize, eps: f64, out: []u32) !usize {
+    if (!(eps >= 0 and std.math.isFinite(eps))) return error.InvalidParameter;
+    if (n > std.math.maxInt(u32)) return error.Overflow;
     if (l.len != try std.math.mul(usize, n, n) or out.len < @min(max_items, n)) return error.LengthMismatch;
     if (n == 0 or max_items == 0) return 0;
     const k_max = @min(max_items, n);
+    // Transposed k_max x n layout: row r holds c_{r, 0..n} contiguously for SIMD updates.
     const cis = try gpa.alloc(f64, k_max * n);
     defer gpa.free(cis);
     @memset(cis, 0);
@@ -34,25 +37,55 @@ pub fn greedy(gpa: std.mem.Allocator, l: []const f64, n: usize, max_items: usize
     defer gpa.free(di2);
     for (0..n) |i| di2[i] = l[i * n + i];
 
-    var j = argmax(di2);
+    var j = argmax(di2) orelse return 0;
     if (di2[j] < eps or !(di2[j] > 0)) return 0;
     out[0] = @intCast(j);
     var count: usize = 1;
+    const lanes = 4;
+    const Vec = @Vector(lanes, f64);
+    const vzero: Vec = @splat(0.0);
     while (count < k_max) {
         const k = count - 1;
         const dj = @sqrt(di2[j]);
-        const cj = cis[j * k_max ..][0..k];
+        di2[j] = -std.math.inf(f64);
+        const ck = cis[k * n ..][0..n];
         const lj = l[j * n ..][0..n];
-        for (0..n) |i| {
-            const ci = cis[i * k_max ..][0..k];
-            var dot: f64 = 0;
-            for (cj, ci) |a, b| dot += a * b;
-            const e = (lj[i] - dot) / dj;
-            cis[i * k_max + k] = e;
+        @memcpy(ck, lj);
+        for (0..k) |r| {
+            const cj_r = cis[r * n + j];
+            const vcj: Vec = @splat(cj_r);
+            const cr = cis[r * n ..][0..n];
+            var i: usize = 0;
+            while (i + lanes <= n) : (i += lanes) {
+                const vck: Vec = ck[i..][0..lanes].*;
+                const vcr: Vec = cr[i..][0..lanes].*;
+                ck[i..][0..lanes].* = vck - vcj * vcr;
+            }
+            while (i < n) : (i += 1) ck[i] -= cj_r * cr[i];
+        }
+        const vdj: Vec = @splat(dj);
+        var i: usize = 0;
+        while (i + lanes <= n) : (i += lanes) {
+            const vd: Vec = di2[i..][0..lanes].*;
+            const active = vd > vzero;
+            if (!@reduce(.Or, active)) {
+                ck[i..][0..lanes].* = vzero;
+                continue;
+            }
+            const ve: Vec = @as(Vec, ck[i..][0..lanes].*) / vdj;
+            ck[i..][0..lanes].* = @select(f64, active, ve, vzero);
+            di2[i..][0..lanes].* = @select(f64, active, vd - ve * ve, vd);
+        }
+        while (i < n) : (i += 1) {
+            if (!(di2[i] > 0)) {
+                ck[i] = 0;
+                continue;
+            }
+            const e = ck[i] / dj;
+            ck[i] = e;
             di2[i] -= e * e;
         }
-        di2[j] = -std.math.inf(f64);
-        j = argmax(di2);
+        j = argmax(di2) orelse break;
         if (di2[j] < eps or !(di2[j] > 0)) break;
         out[count] = @intCast(j);
         count += 1;
@@ -60,11 +93,16 @@ pub fn greedy(gpa: std.mem.Allocator, l: []const f64, n: usize, max_items: usize
     return count;
 }
 
-fn argmax(xs: []const f64) usize {
-    var best: usize = 0;
-    for (xs, 0..) |x, i| if (x > xs[best]) {
-        best = i;
-    };
+fn argmax(xs: []const f64) ?usize {
+    var best: ?usize = null;
+    var best_val: f64 = -std.math.inf(f64);
+    for (xs, 0..) |x, i| {
+        if (!std.math.isFinite(x)) continue;
+        if (best == null or x > best_val) {
+            best = i;
+            best_val = x;
+        }
+    }
     return best;
 }
 
@@ -112,4 +150,39 @@ test "rejects mismatched lengths" {
     try std.testing.expectError(error.LengthMismatch, greedy(gpa, l[0..3], 2, 2, 0, &out));
     try std.testing.expectError(error.LengthMismatch, greedy(gpa, &l, 2, 2, 0, out[0..1]));
     try std.testing.expectError(error.Overflow, greedy(gpa, &l, std.math.maxInt(usize), 2, 0, &out));
+}
+
+test "guards non-finite or negative eps, skips non-finite diagonals, and exercises SIMD path" {
+    const gpa = std.testing.allocator;
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    var out: [6]u32 = undefined;
+    const eye2 = [_]f64{ 1, 0, 0, 1 };
+    try std.testing.expectError(error.InvalidParameter, greedy(gpa, &eye2, 2, 2, -1e-6, out[0..2]));
+    try std.testing.expectError(error.InvalidParameter, greedy(gpa, &eye2, 2, 2, nan, out[0..2]));
+    try std.testing.expectError(error.InvalidParameter, greedy(gpa, &eye2, 2, 2, inf, out[0..2]));
+
+    // Non-finite diagonals at index 0 are skipped by argmax.
+    const bad_diag = [_]f64{
+        nan, 0, 0,
+        0,   2, 0,
+        0,   0, 1,
+    };
+    const got_bad = try greedy(gpa, &bad_diag, 3, 3, 1e-10, out[0..3]);
+    try std.testing.expectEqualSlices(u32, &.{ 1, 2 }, out[0..got_bad]);
+
+    // n = 6 exercises the @Vector(4, f64) SIMD path and scalar tail across multiple steps.
+    const f = [_]f64{
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+        0, 0, 1, 0,
+        0, 0, 0, 1,
+        1, 0, 0, 0,
+        0, 1, 0, 0,
+    };
+    const q = [_]f64{ 1.0, 2.0, 3.0, 4.0, 0.5, 0.5 };
+    var l6: [36]f64 = undefined;
+    try kernel(&f, 4, &q, &l6);
+    const got6 = try greedy(gpa, &l6, 6, 6, 1e-10, &out);
+    try std.testing.expectEqualSlices(u32, &.{ 3, 2, 1, 0 }, out[0..got6]);
 }

@@ -17,20 +17,28 @@ pub const Result = struct {
     value: f64,
 };
 
+inline fn posSim(x: f64) f64 {
+    return if (x > 0) x else if (std.math.isNan(x)) x else 0;
+}
+
 fn objectiveOf(rel: []const f64, sim: []const f64, lambda: f64, set: []const u32) f64 {
     const n = rel.len;
     var total: f64 = 0;
     for (0..n) |i| {
         var best: f64 = 0;
-        for (set) |j| best = @max(best, sim[i * n + j]);
+        for (set) |j| {
+            const s = posSim(sim[i * n + j]);
+            if (std.math.isNan(s)) return s;
+            if (s > best) best = s;
+        }
         total += rel[i] * best;
     }
     for (set) |j| total += lambda * rel[j];
     return total;
 }
 
-/// `sim` is row-major n x n. `rel` must be non-negative. Writes the chosen indices, in the order
-/// they were added, into `out`.
+/// `sim` is row-major n x n. `rel` must be non-negative, `p` non-negative and finite, and
+/// `lambda` finite. Writes the chosen indices, in the order they were added, into `out`.
 pub fn select(
     gpa: std.mem.Allocator,
     rel: []const f64,
@@ -42,31 +50,56 @@ pub fn select(
     out: []u32,
 ) !Result {
     const n = rel.len;
+    if (n > std.math.maxInt(u32)) return error.Overflow;
     if (sim.len != try std.math.mul(usize, n, n) or costs.len != n or out.len < n) return error.LengthMismatch;
+    if (!(p >= 0 and std.math.isFinite(p)) or !std.math.isFinite(lambda)) return error.InvalidParameter;
+
     const cover = try gpa.alloc(f64, n);
     defer gpa.free(cover);
     @memset(cover, 0);
     const taken = try gpa.alloc(bool, n);
     defer gpa.free(taken);
     @memset(taken, false);
+    const inv_weight = try gpa.alloc(f64, n);
+    defer gpa.free(inv_weight);
+    for (costs, inv_weight) |cost, *iw| {
+        if (p == 0) {
+            iw.* = 1.0;
+        } else if (cost == 0) {
+            iw.* = std.math.inf(f64);
+        } else {
+            iw.* = 1.0 / std.math.pow(f64, @as(f64, @floatFromInt(cost)), p);
+        }
+    }
 
     var kept: usize = 0;
     var used: u64 = 0;
     var value: f64 = 0;
+    var single: ?u32 = null;
+    var single_value: f64 = 0;
     while (true) {
         var best: ?usize = null;
         var best_ratio: f64 = 0;
         var best_gain: f64 = 0;
         for (0..n) |j| {
             if (taken[j] or costs[j] > budget - used) continue;
-            var gain: f64 = lambda * rel[j];
+            var gain: f64 = if (lambda == 0) 0 else lambda * rel[j];
             for (0..n) |i| {
-                const s = @max(sim[i * n + j], 0);
+                const s = posSim(sim[i * n + j]);
+                if (std.math.isNan(s)) {
+                    gain = s;
+                    break;
+                }
                 if (s > cover[i]) gain += rel[i] * (s - cover[i]);
             }
             if (!(gain > 0)) continue;
-            const c: f64 = @floatFromInt(costs[j]);
-            const ratio = if (p == 0) gain else if (c == 0) std.math.inf(f64) else gain / std.math.pow(f64, c, p);
+            if (kept == 0 and (single == null or gain > single_value)) {
+                single = @intCast(j);
+                single_value = gain;
+            }
+            const iw = inv_weight[j];
+            const ratio = if (std.math.isInf(iw)) std.math.inf(f64) else gain * iw;
+            if (std.math.isNan(ratio)) continue;
             if (best == null or ratio > best_ratio or (ratio == best_ratio and gain > best_gain)) {
                 best = j;
                 best_ratio = ratio;
@@ -79,19 +112,12 @@ pub fn select(
         kept += 1;
         used += costs[j];
         value += best_gain;
-        for (0..n) |i| cover[i] = @max(cover[i], @max(sim[i * n + j], 0));
-    }
-
-    var single: ?u32 = null;
-    var single_value: f64 = 0;
-    for (0..n) |j| {
-        if (costs[j] > budget) continue;
-        const v = objectiveOf(rel, sim, lambda, &.{@as(u32, @intCast(j))});
-        if (single == null or v > single_value) {
-            single = @intCast(j);
-            single_value = v;
+        for (0..n) |i| {
+            const s = posSim(sim[i * n + j]);
+            if (s > cover[i]) cover[i] = s;
         }
     }
+
     if (single) |s| if (single_value > value) {
         out[0] = s;
         return .{ .kept = 1, .cost = costs[s], .value = single_value };
@@ -144,4 +170,32 @@ test "rejects mismatched lengths" {
     try std.testing.expectError(error.LengthMismatch, select(gpa, &rel, sim[0..3], &.{ 1, 1 }, 2, 0, 1, &out));
     try std.testing.expectError(error.LengthMismatch, select(gpa, &rel, &sim, &.{1}, 2, 0, 1, &out));
     try std.testing.expectError(error.LengthMismatch, select(gpa, &rel, &sim, &.{ 1, 1 }, 2, 0, 1, out[0..1]));
+}
+
+test "rejects invalid p or lambda and handles NaN similarity without poisoning single_value" {
+    const gpa = std.testing.allocator;
+    const nan = std.math.nan(f64);
+    const inf = std.math.inf(f64);
+    const rel = [_]f64{ 1.0, 0.5 };
+    const sim = [_]f64{ 1, 0, 0, 1 };
+    const costs = [_]u32{ 0, 1 };
+    var out: [3]u32 = undefined;
+
+    try std.testing.expectError(error.InvalidParameter, select(gpa, &rel, &sim, &costs, 2, 0, -1, out[0..2]));
+    try std.testing.expectError(error.InvalidParameter, select(gpa, &rel, &sim, &costs, 2, 0, nan, out[0..2]));
+    try std.testing.expectError(error.InvalidParameter, select(gpa, &rel, &sim, &costs, 2, 0, inf, out[0..2]));
+    try std.testing.expectError(error.InvalidParameter, select(gpa, &rel, &sim, &costs, 2, nan, 1, out[0..2]));
+    try std.testing.expectError(error.InvalidParameter, select(gpa, &rel, &sim, &costs, 2, inf, 1, out[0..2]));
+
+    // NaN in sim for column 0 must not be masked to 0 and must not poison best_single for column 2.
+    const rel3 = [_]f64{ 1.0, 0.1, 10.0 };
+    const sim3 = [_]f64{
+        nan, 0, 0,
+        0,   1, 0,
+        0,   0, 1,
+    };
+    const costs3 = [_]u32{ 1, 1, 100 };
+    const r = try select(gpa, &rel3, &sim3, &costs3, 100, 0, 1, &out);
+    try std.testing.expectEqualSlices(u32, &.{2}, out[0..r.kept]);
+    try std.testing.expectApproxEqAbs(@as(f64, 10.0), r.value, 1e-12);
 }

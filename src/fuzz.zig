@@ -123,7 +123,7 @@ fn conformalInvariants(_: void, smith: *Smith) anyerror!void {
     for (0..m) |j| {
         var sum: f64 = 0;
         for (0..n) |i| sum += losses[i * m + j];
-        const passes = nf / (nf + 1) * (sum / nf) + 1 / (nf + 1) <= alpha;
+        const passes = (sum + 1) / (nf + 1) <= alpha;
         if (chosen) |c| {
             if (j < c) try std.testing.expect(!passes);
             if (j == c) try std.testing.expect(passes);
